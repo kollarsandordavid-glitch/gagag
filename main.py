@@ -7224,6 +7224,61 @@ class TestCheckpointRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(key, key3)
 
 
+class TestRuntimeLockRecovery(unittest.TestCase):
+    def setUp(self):
+        self._td = _TestDatabase()
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    def test_lock_records_process_identity(self):
+        checkpoint = CheckpointManager(self._td.checkpoint_path, self._td.db, self._td.lock_path)
+        checkpoint.write_lock()
+        data = json.loads(self._td.lock_path.read_text(encoding="utf-8"))
+        self.assertEqual(data["pid"], os.getpid())
+        self.assertEqual(data["token"], checkpoint._owner_token)
+        self.assertEqual(data["process_start_ticks"], checkpoint._process_start_ticks(os.getpid()))
+        checkpoint.remove_lock()
+        self.assertFalse(self._td.lock_path.exists())
+
+    def test_mismatched_process_identity_is_stale(self):
+        checkpoint = CheckpointManager(self._td.checkpoint_path, self._td.db, self._td.lock_path)
+        payload = {
+            "pid": os.getpid(),
+            "token": "different-owner",
+            "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "process_start_ticks": (checkpoint._process_start_ticks(os.getpid()) or 0) + 1,
+        }
+        self._td.lock_path.write_text(stable_json_dumps(payload), encoding="utf-8")
+        self.assertTrue(checkpoint.detect_unclean_shutdown())
+
+
+class TestWebAssets(unittest.TestCase):
+    def test_manifest_and_service_worker_are_complete(self):
+        manifest = json.loads((ROOT / "static" / "manifest.json").read_text(encoding="utf-8"))
+        service_worker = (ROOT / "static" / "sw.js").read_text(encoding="utf-8")
+        self.assertEqual(manifest["start_url"], "/")
+        self.assertEqual(manifest["display"], "standalone")
+        self.assertTrue(any(icon["src"] == "/static/icon-128.png" for icon in manifest["icons"]))
+        self.assertIn("self.addEventListener(\"fetch\"", service_worker)
+        self.assertIn("caches.open", service_worker)
+
+    @unittest.skipIf(app is None, "Flask is unavailable")
+    def test_flask_static_asset_contract(self):
+        client = app.test_client()
+        expected = {
+            "/": "text/html",
+            "/sw.js": "application/javascript",
+            "/static/manifest.json": "application/json",
+            "/static/icon-128.png": "image/png",
+        }
+        for path, content_type in expected.items():
+            response = client.get(path)
+            self.assertEqual(response.status_code, 200, path)
+            self.assertIn(content_type, response.content_type, path)
+            self.assertGreater(len(response.data), 0, path)
+
+
 class TestConcurrentTaskGroup(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self._td = _TestDatabase()
@@ -7346,6 +7401,8 @@ def run_tests() -> None:
         TestRetryBackoff,
         TestMemorySummarization,
         TestCheckpointRecovery,
+        TestRuntimeLockRecovery,
+        TestWebAssets,
         TestConcurrentTaskGroup,
         TestHealthEndpoints,
         TestToolSandboxSchemaValidation,
