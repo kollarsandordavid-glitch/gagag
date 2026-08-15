@@ -4710,18 +4710,31 @@ class CheckpointManager:
             return None
 
     @staticmethod
-    def _pid_alive(pid: int) -> bool:
+    def _process_start_ticks(pid: int) -> typing.Optional[int]:
+        if pid <= 0:
+            return None
+        try:
+            fields = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").split()
+            return int(fields[21]) if len(fields) > 21 else None
+        except (FileNotFoundError, PermissionError, OSError, ValueError):
+            return None
+
+    @classmethod
+    def _pid_alive(cls, pid: int, expected_start_ticks: typing.Optional[int] = None) -> bool:
         if pid <= 0:
             return False
-        if pid == os.getpid():
+        actual_start_ticks = cls._process_start_ticks(pid)
+        if expected_start_ticks is not None and actual_start_ticks != expected_start_ticks:
+            return False
+        if actual_start_ticks is not None:
             return True
         try:
             os.kill(pid, 0)
-            return True
+            return expected_start_ticks is None
         except ProcessLookupError:
             return False
         except PermissionError:
-            return True
+            return expected_start_ticks is None
         except OSError:
             return False
 
@@ -4733,9 +4746,11 @@ class CheckpointManager:
             return True
         pid = int(data.get("pid", 0) or 0)
         token = str(data.get("token", ""))
+        expected_start_ticks = data.get("process_start_ticks")
+        expected_start_ticks = int(expected_start_ticks) if expected_start_ticks is not None else None
         if pid == os.getpid() and token == self._owner_token:
             return False
-        return not self._pid_alive(pid)
+        return not self._pid_alive(pid, expected_start_ticks)
 
     def write_lock(self) -> None:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -4744,6 +4759,7 @@ class CheckpointManager:
                 "pid": os.getpid(),
                 "token": self._owner_token,
                 "started_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "process_start_ticks": self._process_start_ticks(os.getpid()),
             }
         ).encode("utf-8")
         for _ in range(2):
@@ -4759,9 +4775,12 @@ class CheckpointManager:
                 data = self._read_lock()
                 pid = int((data or {}).get("pid", 0) or 0)
                 token = str((data or {}).get("token", ""))
+                expected_start_ticks = (data or {}).get("process_start_ticks")
+                expected_start_ticks = int(expected_start_ticks) if expected_start_ticks is not None else None
                 if pid == os.getpid() and token == self._owner_token:
                     return
-                if self._pid_alive(pid):
+                legacy_lock_is_stale = expected_start_ticks is None and time.time() - self.lock_path.stat().st_mtime > 86400
+                if self._pid_alive(pid, expected_start_ticks) and not legacy_lock_is_stale:
                     raise RuntimeError(f"runtime lock is held by process {pid}")
                 with contextlib.suppress(FileNotFoundError):
                     self.lock_path.unlink()
@@ -6438,10 +6457,12 @@ if _HAS_FLASK:
 
     @app.route("/sw.js")
     def service_worker():
-        return Response(
-            "self.addEventListener('install',function(event){self.skipWaiting()});self.addEventListener('activate',function(event){event.waitUntil(self.clients.claim())});",
+        return send_from_directory(
+            str(ROOT / "static"),
+            "sw.js",
             mimetype="application/javascript",
-            headers={"Cache-Control": "no-cache"},
+            max_age=0,
+            etag=True,
         )
 
     @app.route("/api/upload/pdf", methods=["POST"])
@@ -6777,7 +6798,7 @@ def _create_fastapi_app() -> typing.Any:
         require_admin(authorization)
         return await asyncio.to_thread(_status_payload)
 
-    @fapp.post("/tasks")
+    @fapp.post("/tasks", status_code=201)
     async def fapi_create_task(data: dict, authorization: str = Header(default="")):
         require_admin(authorization)
         try:
@@ -6794,7 +6815,7 @@ def _create_fastapi_app() -> typing.Any:
             raise HTTPException(status_code=404, detail="not found")
         return details
 
-    @fapp.post("/schedules")
+    @fapp.post("/schedules", status_code=201)
     async def fapi_create_schedule(data: dict, authorization: str = Header(default="")):
         require_admin(authorization)
         try:
@@ -7344,21 +7365,21 @@ def main() -> None:
     if os.environ.get("RUN_TESTS") == "1" or "--run-tests" in sys.argv[1:]:
         run_tests()
         return
-    runtime.start()
     server_mode = str(os.environ.get("APP_SERVER", "flask" if app is not None else "fastapi")).strip().lower()
+    if server_mode not in {"flask", "fastapi"}:
+        raise RuntimeError("APP_SERVER must be flask or fastapi")
+    if server_mode == "flask" and app is None:
+        raise RuntimeError("Flask is unavailable")
+    if server_mode == "fastapi" and (not _HAS_FASTAPI or uvicorn is None or fastapi_app is None):
+        raise RuntimeError("FastAPI or Uvicorn is unavailable")
+    runtime.start()
     try:
         if server_mode == "flask":
-            if app is None:
-                raise RuntimeError("Flask is unavailable")
             from werkzeug.serving import make_server
             server = make_server(CONFIG.api.host, CONFIG.api.port, app, threaded=True)
             server.serve_forever()
-        elif server_mode == "fastapi":
-            if not _HAS_FASTAPI or uvicorn is None or fastapi_app is None:
-                raise RuntimeError("FastAPI or Uvicorn is unavailable")
-            uvicorn.run(fastapi_app, host=CONFIG.api.host, port=CONFIG.api.port, log_level="warning", access_log=False)
         else:
-            raise RuntimeError("APP_SERVER must be flask or fastapi")
+            uvicorn.run(fastapi_app, host=CONFIG.api.host, port=CONFIG.api.port, log_level="warning", access_log=False)
     finally:
         runtime.stop_now()
         _CHAT_JOB_EXECUTOR.shutdown(wait=True, cancel_futures=True)

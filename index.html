@@ -14,11 +14,10 @@
   <meta name="format-detection" content="telephone=no">
   <title>Chat</title>
   <link rel="manifest" href="/static/manifest.json">
-  <link rel="apple-touch-icon" sizes="180x180" href="/static/icon-180.png">
-  <link rel="icon" sizes="192x192" href="/static/icon-192.png">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='22' fill='%23050510'/%3E%3Cpath d='M32 14c-10 0-18 6.7-18 15 0 4.6 2.5 8.7 6.4 11.4-.5 2.5-1.9 4.8-3.9 6.4 3.3-.3 6.4-1.4 9-3.2 2 .6 4.2.9 6.5.9 10 0 18-6.7 18-15S42 14 32 14z' fill='%235f6af7'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/static/vendor/highlight.js/11.9.0/styles/github-dark-dimmed.min.css">
-  <script src="/static/vendor/highlight.js/11.9.0/highlight.min.js"></script>
+  <link rel="apple-touch-icon" sizes="128x128" href="/static/icon-128.png">
+  <link rel="icon" sizes="128x128" href="/static/icon-128.png">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/styles/github-dark-dimmed.min.css">
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js" defer></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
   <style>
     :root {
@@ -2511,7 +2510,12 @@
         return JSON.stringify(value, null, 2);
       }
       async function api(path, options) {
-        var response = await fetch(path, options || {});
+        options = options ? Object.assign({}, options) : {};
+        var protectedPath = path === "/status" || path === "/metrics" || path === "/events" || path.indexOf("/tasks") === 0 || path.indexOf("/schedules") === 0 || path.indexOf("/admin/") === 0 || path.indexOf("/api/instavm/") === 0;
+        if (protectedPath) {
+          options.headers = Object.assign({}, options.headers || {}, adminHeaders());
+        }
+        var response = await fetch(path, options);
         var text = await response.text();
         var data = null;
         try { data = text ? JSON.parse(text) : {}; } catch (e) { data = { raw: text }; }
@@ -2615,28 +2619,38 @@
         catch (error) { $("schedule-list").textContent = error.message; }
       }
       function stopEvents() {
-        if (opsState.eventSource) opsState.eventSource.close();
+        if (opsState.eventSource) opsState.eventSource.abort();
         opsState.eventSource = null;
         $("events-stop").disabled = true;
       }
-      function connectEvents() {
+      async function connectEvents() {
         stopEvents();
         var taskId = $("events-task-id").value.trim();
         var url = "/events" + (taskId ? "?task_id=" + encodeURIComponent(taskId) : "");
-        var source = new EventSource(url);
-        opsState.eventSource = source;
+        var controller = new AbortController();
+        opsState.eventSource = controller;
         $("events-stop").disabled = false;
         $("event-log").textContent = "Kapcsolódás: " + url + "\n";
-        source.onmessage = function(message) {
-          try {
-            var event = JSON.parse(message.data);
-            var output = $("event-log");
-            output.textContent = (opsText(event) + "\n\n" + output.textContent).slice(0, 120000);
-          } catch (error) {}
-        };
-        source.onerror = function() {
-          $("event-log").textContent = "Az eseményfolyam kapcsolata megszakadt.\n" + $("event-log").textContent;
-        };
+        try {
+          var response = await fetch(url, { headers: adminHeaders(), signal: controller.signal });
+          if (!response.ok || !response.body) throw new Error("HTTP " + response.status);
+          var reader = response.body.getReader();
+          var decoder = new TextDecoder();
+          var buffer = "";
+          while (opsState.eventSource === controller) {
+            var part = await reader.read();
+            if (part.done) break;
+            buffer += decoder.decode(part.value, { stream: true });
+            buffer = parseSSEChunk(buffer, function(type, event) {
+              var output = $("event-log");
+              output.textContent = (opsText(event) + "\n\n" + output.textContent).slice(0, 120000);
+            });
+          }
+        } catch (error) {
+          if (error.name !== "AbortError") $("event-log").textContent = "Az eseményfolyam kapcsolata megszakadt: " + error.message + "\n" + $("event-log").textContent;
+        } finally {
+          if (opsState.eventSource === controller) stopEvents();
+        }
       }
       function adminHeaders() {
         var token = $("admin-token").value.trim();
@@ -2730,7 +2744,7 @@
         $("admin-circuit-close").addEventListener("click", changeCircuit("close"));
         $("metrics-load").addEventListener("click", async function() {
           try {
-            var response = await fetch("/metrics");
+            var response = await fetch("/metrics", { headers: adminHeaders() });
             if (!response.ok) throw new Error("HTTP " + response.status);
             $("metrics-output").textContent = await response.text();
           } catch (error) { toast("Metrikák lekérése sikertelen: " + error.message, "err"); }

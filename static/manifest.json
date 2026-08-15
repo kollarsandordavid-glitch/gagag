@@ -1,0 +1,21 @@
+{
+  "name": "Autonomous Agent Chat",
+  "short_name": "Agent Chat",
+  "description": "Secure multimodal chat and autonomous task operator console.",
+  "id": "/",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#000000",
+  "theme_color": "#000000",
+  "lang": "hu",
+  "icons": [
+    {
+      "src": "/static/icon-128.png",
+      "sizes": "128x128",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
